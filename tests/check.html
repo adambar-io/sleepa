@@ -384,6 +384,14 @@
     check('nothing newer than Sleeper’s last change: no live points', Z.zPendSum(plays, 'p', now - 1000, now, sc) === 0);
     check('plays older than 6 minutes stop counting (Sleeper never scored them)', Z.zPendSum([pl(now - 7 * 60000, { rec_td: 1 })], 'p', 0, now, sc) === 0);
     check('negative plays count too (a lost fumble)', near(Z.zPendSum([pl(now - 1000, { fum_lost: 1 })], 'p', 0, now, sc), -2));
+    // overturned plays (Dec 6 2026: a 13-yd catch Chicago challenged; Sleeper kept the catch's stat lines, review_result 'overturned')
+    const T = new Function('const ctx = { players: { p: { team: "JAX" } } };\n' + extract('function zTrimPlay(') + '; return zTrimPlay;')();
+    const raw = function(rev, scoring){ return { play_id: 'x', game_id: 'g', sequence: 5, updated_at: 7, play_stats: [{ player_id: 'p', stats: { rec: 1, rec_yd: 13 } }], metadata: { review_result: rev, is_scoring_play: !!scoring, description: 'd' } }; };
+    const keep = { p: 1 };
+    check('a normal play keeps its stats', T(raw(undefined), keep, {}).st.p.rec === 1 && T(raw(undefined), keep, {}).any === 1);
+    check('an upheld review keeps its stats', T(raw('upheld'), keep, {}).st.p.rec === 1);
+    const ov = T(raw('overturned', true), keep, {});
+    check('an overturned play carries no stats and is not a scoring play', Object.keys(ov.st).length === 0 && ov.any === 0 && ov.s === 0 && ov.ov === 1, JSON.stringify(ov));
   }
   // ---- 3f. Sleepa Assess: available players FantasyPros ranks above mine ----
   section('Sleepa Assess: available players ranked above any of mine (even by one spot)');

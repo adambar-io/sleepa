@@ -7677,7 +7677,7 @@
   // phased in as its game is played; each game's share left comes from its clock. The win probability model (wpSd,
   // winProb) runs after every play. Games that are over snap to Sleeper's official points (stat corrections, points
   // allowed) and the line ends on the number the bar shows. Works whether or not Sleepa was open during the games.
-  const WPC_KEY = 'wpc-feed', WPC_VER = 1, WPC_BACKFILL_GAP = 5 * 60 * 1000, WPC_POLL_GAP = 60 * 1000;
+  const WPC_KEY = 'wpc-feed', WPC_VER = 2, WPC_BACKFILL_GAP = 5 * 60 * 1000, WPC_POLL_GAP = 60 * 1000;
   ctx.wpc = { feed: null, busy: null, memo: {}, uid: 0, kickTs: {} };
   function wpSd(pid, proj){
     const own = volatility(pid), base = WP_CV[posGroup(pid)] || 0.5;
@@ -15497,7 +15497,7 @@
   // 30 s poll per live game can't miss plays; a newest-20 that doesn't reach what we already have is a gap → backfill.
   // Kept per device in IndexedDB ('zone-feed'), only for the current Zone week (reset when the week rolls over);
   // plays are keyed by play ID and trimmed to what the feed needs (rostered players' stats, plus every scoring play).
-  const FEED_KEY = 'zone-feed', FEED_VER = 2, FEED_STALE = 8 * 60 * 1000, FEED_BACKFILL_GAP = 5 * 60 * 1000;
+  const FEED_KEY = 'zone-feed', FEED_VER = 3, FEED_STALE = 8 * 60 * 1000, FEED_BACKFILL_GAP = 5 * 60 * 1000;
   // a team defense's sacks, takeaways and return TDs are credited to its players in the play-by-play: map them back
   const DEF_FROM_PLAYER = { idp_sack: 'sack', idp_int: 'int', idp_ff: 'ff', idp_fum_rec: 'fum_rec', idp_def_td: 'def_td', idp_safe: 'safe', idp_blk_kick: 'blk_kick',
     idp_sack_yd: 'sack_yd', idp_int_ret_yd: 'int_ret_yd', idp_qb_hit: 'qb_hit', idp_tkl_loss: 'tkl_loss', st_td: 'def_st_td', st_fum_rec: 'def_st_fum_rec' };
@@ -15563,14 +15563,17 @@
   function zTrimPlay(x, keep, defTeams){
     const m = x.metadata || {}, st = {};
     let any = false;
-    (x.play_stats || []).forEach(function(s){
+    // Sleeper keeps the original stat lines on a play the officials overturned (review_result 'overturned', play_type
+    // already the real outcome): counting them would credit catches / yards that never happened
+    const overturned = m.review_result === 'overturned';
+    if(!overturned) (x.play_stats || []).forEach(function(s){
       if(!s || !s.player_id || !s.stats) return;
       const p = ctx.players[s.player_id], forDef = !!(defTeams && p && p.team && defTeams[p.team]);
       if(keep[s.player_id] || forDef || m.is_scoring_play){ st[s.player_id] = s.stats; if(keep[s.player_id] || forDef) any = true; }
     });
     return { id: x.play_id, g: x.game_id || '', q: Number(x.sequence) || 0, t: Number(x.time) || 0, u: Number(x.updated_at) || 0,
       qn: m.quarter_name || '', mm: m.time_remaining_minutes, ss: m.time_remaining_seconds, d: m.fantasy_description || m.description || '',
-      s: m.is_scoring_play ? 1 : 0, tm: m.team || '', hp: m.home_points, ap: m.away_points, st: st, any: any ? 1 : 0 };
+      s: m.is_scoring_play && !overturned ? 1 : 0, tm: m.team || '', hp: m.home_points, ap: m.away_points, st: st, any: any ? 1 : 0, ov: overturned ? 1 : 0 };
   }
   // quiet: plays that arrive in a backfill or the first poll of a session get seen = 0, so they never count as "ahead of
   // Sleeper's points" (zPend); plays from later polls carry the time they first showed up
@@ -15581,8 +15584,11 @@
       const g = x.game_id || '', q = Number(x.sequence) || 0;
       if(g && q > (F.max[g] || 0)) F.max[g] = q;
       const p = zTrimPlay(x, keep, defTeams);
-      if(!p.any && !p.s) return;
       const old = F.plays[p.id];
+      if(!p.any && !p.s){
+        if(old && p.ov && (old.any || old.s) && p.u > old.u){ p.seen = old.seen || 0; F.plays[p.id] = p; added++; }   // overturned after we stored it: drop its stats
+        return;
+      }
       if(!old){ p.seen = quiet ? 0 : Date.now(); F.plays[p.id] = p; added++; }
       else if(p.u > old.u){ p.seen = old.seen || 0; F.plays[p.id] = p; added++; }   // Sleeper corrected the play (keeps when it first came in)
     });
