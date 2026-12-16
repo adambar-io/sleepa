@@ -7373,12 +7373,14 @@
     return { state: now < k ? 'pre' : now < k + GAME_LENGTH ? 'in' : 'post', kick: k, src: 'estimate' };
   }
   // Share of the game still to play, 0..1. ESPN clock when we have it; otherwise time since kickoff (flagged est).
+  // overtime as a share of a regulation game, from the seconds on its clock (5:00 if unknown)
+  function otLeft(secs){ return Math.max(0, Math.min(600, typeof secs === 'number' ? secs : 300)) / 3600; }
   function remainingFrac(g){
     if(!g || g.state === 'pre') return { f: 1, est: false };
     if(g.state !== 'in') return { f: 0, est: false };
     if(g.src === 'espn' && g.period){
       if(/HALFTIME/.test(g.name)) return { f: 0.5, est: false };
-      if(g.period > 4) return { f: 0, est: false };                 // overtime: count it as over
+      if(g.period > 4) return { f: otLeft(g.clock), est: false };   // overtime: what's on the 10-minute OT clock
       const left = (4 - g.period) * 900 + (typeof g.clock === 'number' ? g.clock : 450);
       return { f: Math.max(0, Math.min(1, left / 3600)), est: false };
     }
@@ -7684,10 +7686,10 @@
     const cv = own ? (base + Math.max(0.3, Math.min(1, own))) / 2 : base;
     return Math.max(3, proj || 0) * cv;
   }
-  // share of the game still to play when this play started (overtime counts as over, as in remainingFrac)
+  // share of the game still to play when this play started (overtime: its clock, as in remainingFrac)
   function wpcLeft(pl){
     const q = pl.qn === 'OT' ? 5 : Number(pl.qn) || 1;
-    if(q > 4) return 0;
+    if(q > 4) return otLeft((Number(pl.mm) || 0) * 60 + (Number(pl.ss) || 0));
     return Math.max(0, Math.min(1, ((4 - q) * 900 + (Number(pl.mm) || 0) * 60 + (Number(pl.ss) || 0)) / 3600));
   }
   function wpcDefStats(pl, team, teamOf){   // what a team defense did on this play, from the lines of its players (pure zDefPlayStats)
@@ -7768,7 +7770,7 @@
           if(ds) zAddStats(cum[x.pid], ds);
           const opp = x.home ? sc0.a : sc0.h, base = calcPoints(zDerive(cum[x.pid], null), o.sc) || 0;
           const band = typeof opp !== 'number' ? 0 : (calcPoints(zDerive(cum[x.pid], opp), o.sc) || 0) - base;
-          note(x.pid, base + band * (1 - gl), !ds && !scored);   // points allowed count in as the game is played, so kickoff is not a jump
+          note(x.pid, base + band * (pl.qn === 'OT' || Number(pl.qn) > 4 ? 1 : 1 - gl), !ds && !scored);   // points allowed count in as the game is played, so kickoff is not a jump
         });
       }
       const prev = out[out.length - 1], p = now();
@@ -17373,7 +17375,7 @@
       G.legsList.forEach(function(leg){ leg.mine.forEach(function(r){ cnt.mine[r.pid] = (cnt.mine[r.pid] || 0) + 1; }); leg.opp.forEach(function(r){ cnt.opp[r.pid] = (cnt.opp[r.pid] || 0) + 1; }); });
       const who = function(o, lbl){ return Object.keys(o).slice(0, 2).map(function(pid){ return sbLast(ctx.players[pid] || { team: pid, position: 'DEF' }) + ' ' + lbl + (o[pid] > 1 ? ' ×' + o[pid] : ''); }); };
       return '<button type="button" class="sb-game' + (rz ? ' rz' : '') + '" data-sb-game="' + escapeHTML(G.key) + '">' +
-        '<span class="sb-gs' + (live ? ' live' : '') + '">' + (live ? '<i class="sb-ld"></i>' + escapeHTML(liveClock(ga || gh)) : G.kick ? escapeHTML(zKickShort(G.kick)) : 'Later') + (rz ? '<span class="sb-chip mixed">Red zone</span>' : '') + '<em>±' + Math.round(G.swing * 100) + '%</em></span>' +
+        '<span class="sb-gs' + (live ? ' live' : '') + '">' + (live ? '<i class="sb-ld"></i>' + escapeHTML(liveClock(ga || gh).replace(' ', ' · ')) : G.kick ? escapeHTML(zKickShort(G.kick)) : 'Later') + (rz ? '<span class="sb-chip mixed">Red zone</span>' : '') + '<em>±' + Math.round(G.swing * 100) + '%</em></span>' +
         row(t[0], ga) + row(t[1], gh) +
         '<span class="sb-gr"><span class="sb-chip for">Root for ' + escapeHTML(G.root) + '</span><small>' + escapeHTML(who(cnt.mine, 'for').concat(who(cnt.opp, 'against')).join(' · ')) + '</small></span></button>';
     }).join('') + '</div>' + (gs.length > 4 ? sbMore('g', gs.length, a.more.g) : '') + '</section>';

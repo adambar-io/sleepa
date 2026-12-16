@@ -164,7 +164,7 @@
   check('a source with no first-down stats (ESPN) gets them estimated: 5 catches × 0.55', Math.abs(eFix.rec_fd - 2.75) < 1e-9, JSON.stringify(eFix));
 
   section('Actuals: games played and live game clock');
-  const asrc = ['const NON_STAT_KEY', 'const GAME_LENGTH', 'function playedWeek(', 'function remainingFrac('].map(extract).join('\n');
+  const asrc = ['const NON_STAT_KEY', 'const GAME_LENGTH', 'function playedWeek(', 'function otLeft(', 'function remainingFrac('].map(extract).join('\n');
   const a = new Function(asrc + '; return { playedWeek, remainingFrac };')();
   check('active but never played (Sleeper lists gms_active, no gp) is not a game', a.playedWeek({ gms_active: 1, pos_rank_ppr: 999 }) === false);
   check('gp 0 is not a game', a.playedWeek({ gp: 0, rec: 0 }) === false);
@@ -173,7 +173,9 @@
   const near = function(x, y){ return Math.abs(x - y) < 1e-9; };
   check('Q3 8:00 left → 38% of the game left', near(a.remainingFrac({ state: 'in', src: 'espn', name: 'STATUS_IN_PROGRESS', period: 3, clock: 480 }).f, (900 + 480) / 3600));
   check('halftime → half left', a.remainingFrac({ state: 'in', src: 'espn', name: 'STATUS_HALFTIME', period: 2, clock: 0 }).f === 0.5);
-  check('overtime → nothing left to project', a.remainingFrac({ state: 'in', src: 'espn', name: 'STATUS_IN_PROGRESS', period: 5, clock: 300 }).f === 0);
+  const ot = function(clock){ return a.remainingFrac({ state: 'in', src: 'espn', name: 'STATUS_IN_PROGRESS', period: 5, clock: clock }).f; };
+  check('overtime 5:00 left → 5 of 60 minutes still to project', near(ot(300), 300 / 3600), 'got ' + ot(300));
+  check('overtime never counts more than its 10 minutes; unknown clock → 5:00; 0:00 → nothing', near(ot(900), 600 / 3600) && near(ot(null), 300 / 3600) && ot(0) === 0);
   check('before kickoff → all of it; final → none', a.remainingFrac({ state: 'pre' }).f === 1 && a.remainingFrac({ state: 'post' }).f === 0);
   const e = a.remainingFrac({ state: 'in', src: 'estimate', kick: Date.now() - 95 * 60 * 1000 });
   check('no clock: estimated from kickoff and flagged', e.est === true && e.f > 0.45 && e.f < 0.55, 'got ' + e.f.toFixed(2));
@@ -495,7 +497,7 @@
   try{
     const fx = await (await fetch('fixtures/week4.json', { cache: 'no-cache' })).json();
     if(!fx.plays) throw new Error('fixture has no plays: run node tools/make-fixture.js 4 2026');
-    const W = new Function(['const DEF_FROM_PLAYER', 'function calcPoints(', 'function zPtsBand(', 'function zDerive(', 'function zAddStats(', 'function normCdf(', 'function winProb(', 'function wpcLeft(', 'function wpcOffense(', 'function wpcDefStats(', 'function wpcBuild(', 'function wpcScale('].map(extract).join('\n') + '; return { calcPoints, wpcBuild, wpcScale };')();
+    const W = new Function(['const DEF_FROM_PLAYER', 'function calcPoints(', 'function zPtsBand(', 'function zDerive(', 'function zAddStats(', 'function normCdf(', 'function winProb(', 'function otLeft(', 'function wpcLeft(', 'function wpcOffense(', 'function wpcDefStats(', 'function wpcBuild(', 'function wpcScale('].map(extract).join('\n') + '; return { calcPoints, wpcBuild, wpcScale };')();
     const teamOf = function(id){ const p = fx.players[id]; return p ? p.team : null; };
     const IDP = ['DL', 'LB', 'DB', 'DE', 'DT', 'CB', 'S', 'ILB', 'OLB', 'NT', 'SS', 'FS'];
     fx.leagues.forEach(function(L){
