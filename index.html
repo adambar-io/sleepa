@@ -7679,7 +7679,7 @@
   // phased in as its game is played; each game's share left comes from its clock. The win probability model (wpSd,
   // winProb) runs after every play. Games that are over snap to Sleeper's official points (stat corrections, points
   // allowed) and the line ends on the number the bar shows. Works whether or not Sleepa was open during the games.
-  const WPC_KEY = 'wpc-feed', WPC_VER = 2, WPC_BACKFILL_GAP = 5 * 60 * 1000, WPC_POLL_GAP = 60 * 1000;
+  const WPC_KEY = 'wpc-feed', WPC_VER = 3, WPC_BACKFILL_GAP = 5 * 60 * 1000, WPC_POLL_GAP = 60 * 1000;
   ctx.wpc = { feed: null, busy: null, memo: {}, uid: 0, kickTs: {} };
   function wpSd(pid, proj){
     const own = volatility(pid), base = WP_CV[posGroup(pid)] || 0.5;
@@ -7851,6 +7851,7 @@
       if(p.g && p.tm) F.gid[p.tm] = p.g;
       const old = F.plays[p.id];
       if(!old || p.u > old.u){ F.plays[p.id] = p; n++; }
+      else if(zPlayGains(old, p)){ zPlayJoin(old, p); F.plays[p.id] = p; n++; }   // a player added since: his stats on a play we already had
     });
     if(n){ F.v++; F.sorted = null; }
     return n;
@@ -7865,15 +7866,18 @@
     if(W.busy) return W.busy;
     W.busy = (async function(){
       const F = await wpcFeedLoad(spec.week), now = Date.now();
-      const grew = spec.all.some(function(x){ return !F.keep[x.pid]; }) || Object.keys(spec.defs).some(function(t){ return !F.defs[t]; });
+      // a player (or defense) whose game is under way joins the chart: his earlier plays need one week call. Remembered in
+      // F.need until it happens, so a call held back by WPC_BACKFILL_GAP still comes later
+      const on = function(t){ return spec.state[t] === 'in' || spec.state[t] === 'post'; };
+      if(spec.all.some(function(x){ return !F.keep[x.pid] && on(x.team); }) || Object.keys(spec.defs).some(function(t){ return !F.defs[t] && on(t); })) F.need = 1;
       spec.all.forEach(function(x){ F.keep[x.pid] = 1; });
       Object.keys(spec.defs).forEach(function(t){ F.defs[t] = 1; });
       const teams = Object.keys(spec.state), started = teams.filter(function(t){ return spec.state[t] === 'in' || spec.state[t] === 'post'; });
       const missing = started.some(function(t){ const g = F.gid[t]; return !g || F.gap[g] || (spec.state[t] === 'post' && !F.done[g] && !F.max[g]); });
-      if((grew || missing) && now - F.bfTs > (F.bfTs ? WPC_BACKFILL_GAP : 0)){
+      if((F.need || missing) && now - F.bfTs > (F.bfTs ? WPC_BACKFILL_GAP : 0)){
         const d = await zGql(zPlaysQ('week: ' + spec.week));
         wpcMerge(F, d.plays || []);
-        F.bfTs = Date.now(); F.gap = {};
+        F.bfTs = Date.now(); F.gap = {}; F.need = 0;
         started.forEach(function(t){ const g = F.gid[t]; if(g){ F.poll[g] = Date.now(); if(spec.state[t] === 'post') F.done[g] = 1; } });
         F.v++; wpcFeedSave();
         return;
@@ -15331,6 +15335,7 @@
   // CDN holds a copy up to 60 s, so this keeps our share of the delay small; the play feed (~1 play at a time) runs
   // ahead of them and fills the gap (zPend). ~70 requests a minute on a full Sunday slate, far under Sleeper's
   // ~1,000-a-minute guidance; roughly 1 MB a minute of data, only while live and visible.
+  const ZONE_LIMIT = 20 * 1000;   // a Zone request that hasn't answered by then is given up (the plays source allows more: its week call can take 12 s)
   const ZONE_POLL = 15 * 1000, ZONE_REF_MIN = 3 * 1000, ZONE_PROJ_GAP = 10 * 60 * 1000, ZONE_META_TTL = 6 * HOUR, ZONE_STALE = 3 * 60 * 1000;
   const ZONE_SKIP_SLOTS = { BN: 1, IR: 1, TAXI: 1 };
   const ZONE_RZ_POS = { QB: 1, RB: 1, WR: 1, TE: 1, K: 1 };   // offensive players: "in the red zone" means their team has the ball inside the 20
@@ -15434,7 +15439,7 @@
       apply: function(s, week){ ctx.zone.scores = s; ctx.zone.scoresWeek = week; ctx.zone.scoresTs = Date.now(); ctx.zone.sgames = s.__games || []; ctx.zone.sgamesWeek = week; ctx.zone.sgamesTs = Date.now(); return true; } },
     // Phase 2: the play feed. Runs after the others (it needs this refresh's matchups and games). Two failures in a row
     // switch the feed to score changes between refreshes (zFeedDiffCapture) until it works again.
-    { name: 'plays', gap: 0, optional: true, after: true,
+    { name: 'plays', gap: 0, optional: true, after: true, limit: 45 * 1000,
       run: function(week){
         const z = ctx.zone;
         return zoneFetchPlays(week).then(function(r){ z.feedFail = 0; z.feedDiff = false; return r; },
@@ -15454,6 +15459,12 @@
   ];
   function zLeague(id){ return ctx.zone.leagues.find(function(L){ return L.id === id; }); }
 
+  // gives up on a promise after ms, so a request that never answers can't leave the Zone busy (the request itself ends on its own)
+  function zLimit(pr, ms, what){
+    let t = 0;
+    return Promise.race([pr, new Promise(function(_, no){ t = setTimeout(function(){ no(new Error(what + ': no answer in ' + ms / 1000 + ' s')); }, ms); })])
+      .finally(function(){ clearTimeout(t); });
+  }
   async function zoneRefresh(opts){
     opts = opts || {};
     const z = ctx.zone;
@@ -15462,12 +15473,12 @@
     const week = z.week, loadId = z.loadId;
     try{
       await Promise.all(z.leagues.map(function(L){
-        return zoneMeta(L.src, !!opts.meta).then(function(){ L.metaErr = false; }, function(e){ console.warn('Sleepa Zone: league data failed for', L.name, e); L.metaErr = true; });
+        return zLimit(zoneMeta(L.src, !!opts.meta), ZONE_LIMIT, 'league data').then(function(){ L.metaErr = false; }, function(e){ console.warn('Sleepa Zone: league data failed for', L.name, e); L.metaErr = true; });
       }));
       if(loadId !== z.loadId) return;
       const now = Date.now();
       const due = zoneSources.filter(function(s){ return (!s.when || s.when()) && (opts.force || !s.week || s.week !== week || now - (s.ts || 0) >= s.gap); });
-      const runAll = function(list){ return Promise.all(list.map(function(s){ return Promise.resolve().then(function(){ return s.run(week); }).catch(function(e){ console.warn('Sleepa Zone: ' + s.name + ' unavailable', e); return undefined; }); })); };
+      const runAll = function(list){ return Promise.all(list.map(function(s){ return zLimit(Promise.resolve().then(function(){ return s.run(week); }), s.limit || ZONE_LIMIT, s.name).catch(function(e){ console.warn('Sleepa Zone: ' + s.name + ' unavailable', e); return undefined; }); })); };
       let failed = false;
       const applyAll = function(list, res){
         list.forEach(function(s, i){
@@ -15499,7 +15510,7 @@
   // 30 s poll per live game can't miss plays; a newest-20 that doesn't reach what we already have is a gap → backfill.
   // Kept per device in IndexedDB ('zone-feed'), only for the current Zone week (reset when the week rolls over);
   // plays are keyed by play ID and trimmed to what the feed needs (rostered players' stats, plus every scoring play).
-  const FEED_KEY = 'zone-feed', FEED_VER = 3, FEED_STALE = 8 * 60 * 1000, FEED_BACKFILL_GAP = 5 * 60 * 1000;
+  const FEED_KEY = 'zone-feed', FEED_VER = 4, FEED_STALE = 8 * 60 * 1000, FEED_BACKFILL_GAP = 5 * 60 * 1000;
   // a team defense's sacks, takeaways and return TDs are credited to its players in the play-by-play: map them back
   const DEF_FROM_PLAYER = { idp_sack: 'sack', idp_int: 'int', idp_ff: 'ff', idp_fum_rec: 'fum_rec', idp_def_td: 'def_td', idp_safe: 'safe', idp_blk_kick: 'blk_kick',
     idp_sack_yd: 'sack_yd', idp_int_ret_yd: 'int_ret_yd', idp_qb_hit: 'qb_hit', idp_tkl_loss: 'tkl_loss', st_td: 'def_st_td', st_fum_rec: 'def_st_fum_rec' };
@@ -15577,6 +15588,10 @@
       qn: m.quarter_name || '', mm: m.time_remaining_minutes, ss: m.time_remaining_seconds, d: m.fantasy_description || m.description || '',
       s: m.is_scoring_play && !overturned ? 1 : 0, tm: m.team || '', hp: m.home_points, ap: m.away_points, st: st, any: any ? 1 : 0, ov: overturned ? 1 : 0 };
   }
+  // a newer copy of a stored play that carries a player the stored copy doesn't (he mattered only after it was saved:
+  // a second chart, the Scoreboard widening the feed). Same play, so his stats join the ones already kept.
+  function zPlayGains(old, p){ for(const id in p.st){ if(!old.st || !old.st[id]) return true; } return false; }
+  function zPlayJoin(old, p){ p.st = Object.assign({}, old.st, p.st); p.any = old.any || p.any ? 1 : 0; p.s = old.s || p.s ? 1 : 0; if(!p.d) p.d = old.d; }
   // quiet: plays that arrive in a backfill or the first poll of a session get seen = 0, so they never count as "ahead of
   // Sleeper's points" (zPend); plays from later polls carry the time they first showed up
   function zFeedMerge(F, arr, keep, defTeams, quiet){
@@ -15593,6 +15608,7 @@
       }
       if(!old){ p.seen = quiet ? 0 : Date.now(); F.plays[p.id] = p; added++; }
       else if(p.u > old.u){ p.seen = old.seen || 0; F.plays[p.id] = p; added++; }   // Sleeper corrected the play (keeps when it first came in)
+      else if(zPlayGains(old, p)){ zPlayJoin(old, p); p.seen = old.seen || 0; F.plays[p.id] = p; added++; }
     });
     if(added){ F.v++; ctx.zone.feedSorted = null; }
     return added;
@@ -15610,13 +15626,22 @@
     const started = zFeedGames(week, rel.teams).filter(function(g){ return g.started; });
     if(!started.length) return { added: 0 };
     const stale = started.some(function(g){ return !F.sync[g.gid] || (!F.done[g.gid] && now - F.sync[g.gid] > FEED_STALE); });
-    if(stale && now - (F.backfillTs || 0) > FEED_BACKFILL_GAP){
-      const d = await zGql(zPlaysQ('week: ' + week));
-      const added = zFeedMerge(F, d.plays || [], rel.keep, rel.defTeams, true);
-      if(!z.feedBase) z.feedBase = Date.now();
-      started.forEach(function(g){ F.sync[g.gid] = Date.now(); if(g.done) F.done[g.gid] = 1; });
-      F.backfillTs = Date.now(); zFeedSave();
-      return { added: added, backfill: true };
+    // someone who matters now (the Scoreboard opened, a lineup changed) and whose game is under way: his earlier plays
+    // come with the next week call (F.need holds it until then)
+    const on = {}; started.forEach(function(g){ on[g.home] = 1; on[g.away] = 1; });
+    F.kept = F.kept || {};
+    if(Object.keys(rel.keep).some(function(pid){ const p = ctx.players[pid], t = (p && p.team) || pid; return !F.kept[pid] && on[t]; })) F.need = 1;
+    if((stale || F.need) && now - (F.backfillTs || 0) > FEED_BACKFILL_GAP){
+      F.backfillTs = now;   // set before the call: a failing week call waits the same gap before it is tried again
+      try{
+        const d = await zGql(zPlaysQ('week: ' + week));
+        const added = zFeedMerge(F, d.plays || [], rel.keep, rel.defTeams, true);
+        if(!z.feedBase) z.feedBase = Date.now();
+        started.forEach(function(g){ F.sync[g.gid] = Date.now(); if(g.done) F.done[g.gid] = 1; });
+        Object.assign(F.kept, rel.keep); F.need = 0;
+        F.backfillTs = Date.now(); zFeedSave();
+        return { added: added, backfill: true };
+      }catch(e){ console.warn('Sleepa Zone: the week of plays failed, polling each game instead', e); }
     }
     let added = 0;
     const quiet = !z.feedBase;   // the first poll of a session catches up quietly
@@ -15624,7 +15649,8 @@
       const had = F.max[g.gid] || 0;
       return zGql(zPlaysQ('game_id: "' + g.gid + '"')).then(function(d){
         const arr = d.plays || [], oldest = arr.length ? Math.min.apply(null, arr.map(function(x){ return Number(x.sequence) || 0; })) : 0;
-        F.sync[g.gid] = had && arr.length >= 20 && oldest > had ? 0 : Date.now();   // 0 = a gap: backfill next time
+        if(had && arr.length >= 20 && oldest > had) F.sync[g.gid] = 0;   // a gap: backfill next time
+        else if(F.sync[g.gid] || arr.length < 20) F.sync[g.gid] = Date.now();   // a game no week call has caught up yet (it failed, or waits its gap) stays due, unless these are all its plays
         added += zFeedMerge(F, arr, rel.keep, rel.defTeams, quiet);
         if(g.done) F.done[g.gid] = 1;
       });
@@ -16803,6 +16829,15 @@
     // any NFL game in progress this week: the Scoreboard and the "All NFL" feed show matchups beyond mine
     if(z.week === z.homeWeek && z.games && z.gamesWeek === z.week && Object.keys(z.games).some(function(t){ const g = z.games[t]; return g && g.state === 'in'; })) return true;
     if(z.week === z.homeWeek && (z.sgames || []).some(function(g){ return g.live; })) return true;
+    // the schedule: a game kicking off now, or under way and not known final. The lists above only refresh while this
+    // is true, so without it a late game with none of my starters would never wake the Zone
+    const k = z.week === z.homeWeek && ctx.nfl && ctx.nfl.kick;
+    if(k) for(const t in k){
+      const x = Date.parse(k[t] && k[t][String(z.week)]);
+      if(isNaN(x) || x - now > 60 * 1000 || now - x > GAME_LENGTH + 45 * 60 * 1000) continue;
+      const g = z.games && z.gamesWeek === z.week ? z.games[t] : null;
+      if(!g || g.state !== 'post') return true;
+    }
     return !!(ctx.zone.models && ctx.zone.models.some(function(M){
       return M.live || [M.my, M.opp].some(function(s){ return s && s.rows.some(function(r){ return r.state === 'pre' && r.g && r.g.kick && r.g.kick - now < 60 * 1000; }); });
     }));

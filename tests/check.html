@@ -395,6 +395,65 @@
     const ov = T(raw('overturned', true), keep, {});
     check('an overturned play carries no stats and is not a scoring play', Object.keys(ov.st).length === 0 && ov.any === 0 && ov.s === 0 && ov.ov === 1, JSON.stringify(ov));
   }
+  section('Sleepa Zone: players added mid-game, failing requests, waking for any game');
+  {
+    const names = ['function zTrimPlay(', 'function zPlayGains(', 'function zPlayJoin(', 'function zFeedMerge(', 'function wpcMerge(', 'function wpcFetch(', 'function zoneFetchPlays(', 'function zLimit('];
+    const mk = new Function('env', 'with(env){ ' + names.map(function(n){ return (/wpcFetch|zoneFetchPlays/.test(n) ? 'async ' : '') + extract(n); }).join('\n') + '; return { zFeedMerge, wpcMerge, wpcFetch, zoneFetchPlays, zLimit }; }');
+    // one completed pass: the QB's and the receiver's stat lines on the same play; one run play
+    const plays = [
+      { play_id: 'a', game_id: 'g', sequence: 1, updated_at: 5, metadata: {}, play_stats: [{ player_id: 'qb', stats: { pass_cmp: 1, pass_yd: 20 } }, { player_id: 'wr', stats: { rec: 1, rec_yd: 20 } }] },
+      { play_id: 'b', game_id: 'g', sequence: 2, updated_at: 5, metadata: {}, play_stats: [{ player_id: 'wr', stats: { rush_att: 1, rush_yd: 4 } }] }];
+    const env = { ctx: { players: { qb: { team: 'KC' }, wr: { team: 'KC' } }, zone: { feedBase: 1, feedSorted: null }, wpc: { busy: null } },
+      FEED_STALE: 8 * 60000, FEED_BACKFILL_GAP: 5 * 60000, WPC_BACKFILL_GAP: 5 * 60000, WPC_POLL_GAP: 60000,
+      zPlaysQ: function(f){ return f; }, zFeedSave: function(){}, wpcFeedSave: function(){}, calls: [], fail: false };
+    const filler = []; for(let i = 3; i < 23; i++) filler.push({ play_id: 'f' + i, game_id: 'g', sequence: i, updated_at: 5, metadata: {}, play_stats: [] });   // a game well under way: newest 20 isn't all of it
+    env.zGql = async function(q){ env.calls.push(q.split(':')[0]); if(env.fail && q.indexOf('week') === 0) throw new Error('GraphQL 504'); return { plays: q.indexOf('game_id') === 0 ? filler.concat(plays) : plays }; };
+    const M = mk(env);
+    const Z = { plays: {}, max: {}, v: 1 };
+    M.zFeedMerge(Z, plays, { qb: 1 }, {}, true); M.zFeedMerge(Z, plays, { qb: 1, wr: 1 }, {}, true);
+    check('Zone feed: a receiver added after his QB gets his catch on the play already stored', !!(Z.plays.a.st.wr && Z.plays.a.st.qb && Z.plays.b), JSON.stringify(Z.plays.a.st));
+    M.zFeedMerge(Z, plays, { wr: 1 }, {}, true);
+    check('…and the QB keeps his line when he stops mattering', !!Z.plays.a.st.qb);
+    const W = { keep: { qb: 1 }, defs: {}, plays: {}, max: {}, gid: {}, v: 1 };
+    M.wpcMerge(W, plays); W.keep.wr = 1; M.wpcMerge(W, plays);
+    check('Chart feed: same, for a play kept for its clock', !!(W.plays.a.st.wr && W.plays.b.st.wr), JSON.stringify(W.plays.b));
+    // wpcFetch: a second chart opened a minute after the week call still gets its player's earlier plays (once the gap passes)
+    const WF = { keep: {}, defs: {}, plays: {}, max: {}, gid: {}, gap: {}, done: {}, poll: {}, bfTs: 0, v: 1, week: 16 };
+    env.wpcFeedLoad = async function(){ return WF; };
+    const spec = function(pid){ return { week: 16, all: [{ pid: pid, team: 'KC' }], defs: {}, state: { KC: 'in' } }; };
+    env.calls.length = 0;
+    await M.wpcFetch(spec('qb')); WF.bfTs = Date.now() - 60000;   // the week call just ran, for the QB's chart
+    await M.wpcFetch(spec('wr'));
+    const held = WF.need === 1;
+    WF.bfTs = Date.now() - 6 * 60000; await M.wpcFetch(spec('wr'));
+    check('Chart feed: a player added inside the 5-minute gap is backfilled once it passes', held && WF.need === 0 && !!(WF.plays.b && WF.plays.b.st.wr), 'calls ' + env.calls.join(', '));
+    // zoneFetchPlays: a failing week call falls back to each game's newest plays, and waits 5 minutes before trying again
+    const ZF = { sync: {}, done: {}, max: {}, plays: {}, backfillTs: 0, v: 1 };
+    Object.assign(env, { zFeedLoad: async function(){ return ZF; }, zFeedRelevant: function(){ return { keep: { qb: 1 }, teams: { KC: 1 }, defTeams: {} }; },
+      zFeedGames: function(){ return [{ gid: 'g', home: 'KC', away: 'DEN', started: true, done: false }]; } });
+    env.fail = true; env.calls.length = 0;
+    await M.zoneFetchPlays(16); await M.zoneFetchPlays(16);
+    check('a failing week call: each game is still polled, the week call is not retried every refresh, the game stays due for it', env.calls.join(',') === 'week,game_id,game_id' && !!ZF.plays.a && !ZF.sync.g, env.calls.join(', '));
+    env.fail = false; env.calls.length = 0; ZF.backfillTs = Date.now() - 6 * 60000;
+    await M.zoneFetchPlays(16);
+    check('…and once it works the game is caught up and marked in sync', env.calls.join(',') === 'week' && !!ZF.sync.g && ZF.need === 0, env.calls.join(', '));
+    env.calls.length = 0;
+    env.zFeedRelevant = function(){ return { keep: { qb: 1, wr: 1 }, teams: { KC: 1 }, defTeams: {} }; };
+    await M.zoneFetchPlays(16);
+    check('Zone feed: a player whose game is on joining the feed is marked for the next week call', ZF.need === 1 && env.calls.join(',') === 'game_id', env.calls.join(', '));
+    let gaveUp = '';
+    await M.zLimit(new Promise(function(){}), 30, 'matchups').catch(function(e){ gaveUp = e.message; });
+    check('a request that never answers is given up', /matchups: no answer/.test(gaveUp), gaveUp);
+    // zoneLive: a game on the schedule wakes the Zone even when none of my starters play in it
+    const now = Date.now(), kick = function(min){ return { DEN: { 16: new Date(now + min * 60000).toISOString() } }; };
+    const live = function(k, games){
+      const zx = { week: 16, homeWeek: 16, gamesWeek: 16, games: games || {}, sgames: [], models: [] };
+      return new Function('ctx', 'GAME_LENGTH', extract('function zoneLive(') + '; return zoneLive();')({ zone: zx, nfl: { kick: k } }, 190 * 60000);
+    };
+    check('a night game 20 minutes in, none of my starters: Zone stays live', live(kick(-20)) === true);
+    check('…not once ESPN has it final', live(kick(-20), { DEN: { state: 'post' } }) === false);
+    check('…not two hours before kickoff, nor long after it', live(kick(120)) === false && live(kick(-5 * 60)) === false);
+  }
   // ---- 3f. Sleepa Assess: available players FantasyPros ranks above mine ----
   section('Sleepa Assess: available players ranked above any of mine (even by one spot)');
   {
