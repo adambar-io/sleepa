@@ -15676,11 +15676,11 @@
   function zPtsBand(p){ return p === 0 ? 'pts_allow_0' : p <= 6 ? 'pts_allow_1_6' : p <= 13 ? 'pts_allow_7_13' : p <= 20 ? 'pts_allow_14_20' : p <= 27 ? 'pts_allow_21_27' : p <= 34 ? 'pts_allow_28_34' : 'pts_allow_35p'; }
   function zDerive(cum, oppPts){
     const d = Object.assign({}, cum), n = function(k){ return cum[k] || 0; };
-    const th = function(key, v, t){ if(v >= t) d[key] = 1; };
-    th('bonus_rush_yd_100', n('rush_yd'), 100); th('bonus_rush_yd_200', n('rush_yd'), 200);
-    th('bonus_rec_yd_100', n('rec_yd'), 100); th('bonus_rec_yd_200', n('rec_yd'), 200);
-    th('bonus_pass_yd_300', n('pass_yd'), 300); th('bonus_pass_yd_400', n('pass_yd'), 400);
-    th('bonus_rush_rec_yd_100', n('rush_yd') + n('rec_yd'), 100); th('bonus_rush_rec_yd_200', n('rush_yd') + n('rec_yd'), 200);
+    const th = function(key, v, t, top){ if(v >= t && !(v >= top)) d[key] = 1; };   // Sleeper pays only the highest yardage bonus reached (200 replaces 100)
+    th('bonus_rush_yd_100', n('rush_yd'), 100, 200); th('bonus_rush_yd_200', n('rush_yd'), 200);
+    th('bonus_rec_yd_100', n('rec_yd'), 100, 200); th('bonus_rec_yd_200', n('rec_yd'), 200);
+    th('bonus_pass_yd_300', n('pass_yd'), 300, 400); th('bonus_pass_yd_400', n('pass_yd'), 400);
+    th('bonus_rush_rec_yd_100', n('rush_yd') + n('rec_yd'), 100, 200); th('bonus_rush_rec_yd_200', n('rush_yd') + n('rec_yd'), 200);
     th('bonus_tkl_10p', n('idp_tkl') || n('idp_tkl_solo') + n('idp_tkl_ast'), 10);
     th('bonus_sack_2p', n('idp_sack'), 2);
     if(oppPts !== null && oppPts !== undefined){ d[zPtsBand(oppPts)] = 1; d.pts_allow = oppPts; }
